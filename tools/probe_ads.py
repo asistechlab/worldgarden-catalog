@@ -16,6 +16,12 @@
 не сохраняются. В отчёт попадают только названия, адреса и признаки.
 
     python tools/probe_ads.py --sample 200 --workers 20
+
+Режим ежемесячной сборки: проверить собранную базу и поставить потоки с
+заставкой последними (ничего не удаляется). Проверяются только каналы с
+несколькими потоками — у остальных переставлять нечего.
+
+    python tools/probe_ads.py --apply app/src/main/assets/databases/catalog.db
 """
 
 import argparse
@@ -96,12 +102,23 @@ def analyse(frames):
     return {"flags": flags, "hashes": hashes, "known": known}
 
 
+def pieces(value):
+    """Пять кусков отпечатка: при отличии не больше 4 бит хотя бы один совпадёт."""
+    return [(n, (value >> (n * 13)) & 0x1FFF) for n in range(5)]
+
+
 def mark_shared(results):
     """Помечает потоки, чья картинка повторяется на нескольких разных каналах."""
-    seen = [(h, i) for i, r in enumerate(results) for h in r["hashes"]]
+    index = collections.defaultdict(set)
     for i, result in enumerate(results):
         for h in result["hashes"]:
-            others = {results[j]["itemId"] for other, j in seen if distance(h, other) <= SHARED_BITS}
+            for piece in pieces(h):
+                index[piece].add((h, i))
+    for i, result in enumerate(results):
+        for h in result["hashes"]:
+            others = {results[j]["itemId"]
+                      for piece in pieces(h) for other, j in index[piece]
+                      if distance(h, other) <= SHARED_BITS}
             if len(others) >= SHARED_CHANNELS:
                 result["flags"].append("shared")
                 result["sharedWith"] = len(others)
@@ -152,6 +169,66 @@ def load_streams(path):
     return [dict(r) for r in rows]
 
 
+# С такими признаками поток уходит в конец списка своего канала. Просто
+# неподвижная картинка (static) бывает и у настоящих каналов — не наказываем.
+# Не открывшийся с GitHub (failed) тоже: у пользователя он может играть.
+DEMOTE = {"known", "shared", "blank"}
+
+
+def probe_all(streams, workers, timeout):
+    results = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(grab, s, timeout): s for s in streams}
+        for future in concurrent.futures.as_completed(futures):
+            source = futures[future]
+            results.append(dict(future.result(), id=source.get("id"), group=source.get("group")))
+            if len(results) % 250 == 0:
+                print("  %d / %d" % (len(results), len(streams)), flush=True)
+    mark_shared(results)
+    return results
+
+
+def reorder(db, flagged):
+    """Переставляет потоки с id из flagged в конец; возвращает число каналов."""
+    rows = db.execute("SELECT id, itemId FROM streams WHERE kind = 'tv' "
+                      "ORDER BY itemId, position, id").fetchall()
+    channels = collections.defaultdict(list)
+    for stream_id, item in rows:
+        channels[item].append(stream_id)
+    changed = 0
+    for ids in channels.values():
+        wanted = sorted(ids, key=lambda i: i in flagged)  # сортировка устойчивая
+        if wanted != ids:
+            changed += 1
+            db.executemany("UPDATE streams SET position = ? WHERE id = ?",
+                           [(position, i) for position, i in enumerate(wanted)])
+    db.commit()
+    return changed
+
+
+def apply(path, workers, timeout):
+    db = sqlite3.connect(path)
+    db.row_factory = sqlite3.Row
+    streams = [dict(r) for r in db.execute(
+        "SELECT s.id, s.itemId, s.url, s.userAgent, s.referrer, c.name FROM streams s "
+        "JOIN tv_channels c ON c.id = s.itemId WHERE s.kind = 'tv' AND s.itemId IN "
+        "(SELECT itemId FROM streams WHERE kind = 'tv' GROUP BY itemId HAVING COUNT(*) > 1)")]
+    db.row_factory = None
+    print("checking %d TV streams for ad screens" % len(streams), flush=True)
+    results = probe_all(streams, workers, timeout)
+    flagged = {r["id"] for r in results if DEMOTE & set(r["flags"])}
+    changed = reorder(db, flagged)
+    db.close()
+    counts = collections.Counter(f for r in results for f in r["flags"])
+    text = ("# Реклама в ТВ-потоках\n\nПроверено потоков: %d. Признаки: %s. "
+            "Переставлен порядок у каналов: %d.\n" % (len(results), dict(counts), changed))
+    print(text)
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a", encoding="utf-8") as f:
+            f.write(text)
+
+
 def report(results):
     lines = ["# Проба: реклама в ТВ-потоках", ""]
     lines += ["| Группа | Всего | failed | blank | static | shared | known |",
@@ -183,7 +260,12 @@ def main():
     parser.add_argument("--sample", type=int, default=200)
     parser.add_argument("--workers", type=int, default=20)
     parser.add_argument("--timeout", type=float, default=60)
+    parser.add_argument("--apply", metavar="catalog.db")
     args = parser.parse_args()
+
+    if args.apply:
+        apply(args.apply, args.workers, args.timeout)
+        return
 
     manifest = json.loads(download(MANIFEST))
     with tempfile.TemporaryDirectory() as folder:
