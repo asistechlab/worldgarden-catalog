@@ -101,6 +101,9 @@ def is_adult_name(*names):
 # пользователя 2026-12-02): не удаляем (у части каналов других потоков нет),
 # а ставим после всех остальных.
 LAST_RESORT_HOSTS = ("cinerama.uz",)
+# В этих странах такие потоки убираются совсем, а каналы без других потоков
+# в каталог не попадают (решение пользователя 2026-12-02).
+DROP_LAST_RESORT_COUNTRIES = {"UZ"}
 
 
 def is_last_resort(url):
@@ -411,6 +414,11 @@ def build_tv(index, max_streams, per_country, refresh):
     for channel in channels:
 
         channel_streams = streams_by_channel.get(channel["id"])
+
+        if channel_streams and channel.get("country") in DROP_LAST_RESORT_COUNTRIES:
+            kept = [s for s in channel_streams if not is_last_resort(s["url"])]
+            stats["streams dropped: ad screen"] += len(channel_streams) - len(kept)
+            channel_streams = kept
 
         if not channel_streams:
             stats["skipped: no streams"] += 1
