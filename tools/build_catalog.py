@@ -96,6 +96,17 @@ ADULT_CHANNEL_IDS = {
 def is_adult_name(*names):
     return any(name and ADULT_NAME_RE.search(name) for name in names)
 
+
+# Ретрансляторы, чей поток вместо канала показывает свою рекламу (решение
+# пользователя 2026-12-02): не удаляем (у части каналов других потоков нет),
+# а ставим после всех остальных.
+LAST_RESORT_HOSTS = ("cinerama.uz",)
+
+
+def is_last_resort(url):
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    return any(host == bad or host.endswith("." + bad) for bad in LAST_RESORT_HOSTS)
+
 CACHE_DIR = os.path.join(ROOT, "tools", "cache", "iptv")
 CITIES_JSON = os.path.join(ROOT, "app", "src", "main", "assets", "data", "cities.json")
 STATUS_JSON = os.path.join(ROOT, "tools", "cache", "stream_status.json")
@@ -475,8 +486,10 @@ def build_tv(index, max_streams, per_country, refresh):
             "national": int(national),
         })
 
-        # Сначала потоки основного фида, из них сначала https.
+        # Сначала потоки основного фида, из них сначала https;
+        # ретрансляторы с рекламой — в самом конце.
         channel_streams.sort(key=lambda s: (
+            is_last_resort(s["url"]),
             s.get("feed") not in (None, main_feed),
             not s["url"].startswith("https://"),
         ))
